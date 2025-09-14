@@ -1,0 +1,1020 @@
+// leagues-extension.js
+// ************************************************************
+// *** DÉBUT DE LA SECTION POUR L'INITIALISATION FIREBASE ***
+// ************************************************************
+// 1. Tes informations de configuration Firebase Client SDK (Remplace les YOUR_... avec tes vraies valeurs)
+const firebaseConfig = {
+  apiKey: "AIzaSyAxwNs55WQQCTv0ShN_g4jb1_5PegPjgs", // <-- TRÈS IMPORTANT : Remplace ceci par ta VRAIE apiKey depuis les paramètres de ton projet Firebase !
+  authDomain: "dino-meilleur-score-classement.firebaseapp.com",
+  projectId: "dino-meilleur-score-classement",
+  storageBucket: "dino-meilleur-score-classement.appspot.com",
+  messagingSenderId: "879037843002",
+  appId: "1:879037843002:web:a40483052bcb5e73fad703" // <-- TRÈS IMPORTANT : Remplace ceci par ta VRAIE appId depuis les paramètres de ton projet Firebase !
+};
+// Variables pour stocker l'application Firebase et l'instance d'authentification
+let firebaseAppInstance;
+let firebaseAuthInstance;
+let firebaseSdkLoaded = false; // Flag pour s'assurer que le SDK n'est chargé qu'une fois
+// Fonction pour charger dynamiquement le SDK Firebase
+async function loadFirebaseSdk() {
+    if (firebaseSdkLoaded) {
+        return Promise.resolve(); // Déjà chargé ou en cours de chargement
+    }
+    firebaseSdkLoaded = true; // Indique que le chargement a commencé
+    return new Promise((resolve, reject) => {
+        // Vérifie si l'objet 'firebase' est déjà disponible (par exemple, si une autre extension l'a déjà chargé)
+        if (typeof firebase !== 'undefined' && firebase.apps && firebase.apps.length > 0) {
+            console.log("Firebase SDK déjà disponible, pas de chargement dynamique.");
+            resolve();
+            return;
+        }
+        const scriptsToLoad = [
+            "https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js",
+            "https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"
+        ];
+        let loadedCount = 0;
+        const totalScripts = scriptsToLoad.length;
+        function scriptLoaded() {
+            loadedCount++;
+            if (loadedCount === totalScripts) {
+                console.log("Tous les scripts Firebase SDK chargés dynamiquement.");
+                resolve();
+            }
+        }
+        scriptsToLoad.forEach(src => {
+            const script = document.createElement('script');
+            script.src = src;
+            script.async = true;
+            script.onload = scriptLoaded;
+            script.onerror = () => {
+                console.error(`Erreur de chargement du script Firebase: ${src}`);
+                reject(new Error(`Failed to load Firebase script: ${src}`));
+            };
+            document.head.appendChild(script);
+        });
+    });
+}
+// **********************************************************
+// *** FIN DE LA SECTION POUR L'INITIALISATION FIREBASE ***
+// **********************************************************
+class LeaguesExtension {
+    constructor(runtime) {
+        this.runtime = runtime;
+        this.RENDER_URL = "https://leaderboard-259s.onrender.com"; // Assurez-vous que c'est bien votre URL !
+        
+        this.authToken = null; 
+        this.myUserId = null;  
+        this.myUsername = null;
+        
+        this.cachedScores = new Map();
+        this.isLastCheckNewRecord = false;
+        this.autoRefreshIntervals = new Map(); // Pour gérer les intervalles d'actualisation automatique
+        // Nous allons initialiser Firebase Auth une fois que le SDK est chargé
+        this.firebaseAuth = null;
+        // Appel du chargement du SDK et de l'initialisation de Firebase
+        this.initializeFirebaseInExtension();
+    }
+    async initializeFirebaseInExtension() {
+        if (firebaseAuthInstance) { // Si déjà initialisé globalement
+            this.firebaseAuth = firebaseAuthInstance;
+            console.log("Firebase Auth déjà prêt.");
+            return;
+        }
+        try {
+            await loadFirebaseSdk(); // Attendre que le SDK soit chargé
+            if (typeof firebase !== 'undefined') {
+                if (!firebase.apps.length) {
+                    firebaseAppInstance = firebase.initializeApp(firebaseConfig);
+                    console.log("Firebase Client SDK initialisé dans l'extension.");
+                } else {
+                    firebaseAppInstance = firebase.app();
+                    console.log("Firebase Client SDK déjà initialisé via une autre app.");
+                }
+                firebaseAuthInstance = firebase.auth(); // Récupère l'instance d'authentification
+                this.firebaseAuth = firebaseAuthInstance; // Stocke dans l'instance de l'extension
+            } else {
+                console.error("Firebase Client SDK non trouvé après chargement dynamique.");
+            }
+        } catch (error) {
+            console.error("Erreur lors de l'initialisation Firebase dans l'extension:", error);
+        }
+    }
+    getInfo() {
+        return {
+            id: 'leagues',
+            name: 'Ligues',
+            blocks: [
+                {
+                    opcode: 'loadUserIdByIndex',
+                    blockType: Scratch.BlockType.COMMAND,
+                    text: 'charger l\'ID d\'utilisateur [INDEX]',
+                    arguments: {
+                        INDEX: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 }
+                    }
+                },
+                {
+                    opcode: 'deleteSessionByIndex',
+                    blockType: Scratch.BlockType.COMMAND,
+                    text: 'effacer la session [INDEX]',
+                    arguments: {
+                        INDEX: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 }
+                    }
+                },
+                {
+                    opcode: 'authenticateGuest',
+                    blockType: Scratch.BlockType.COMMAND,
+                    text: 'se connecter comme invité (nouvelle session)',
+                },
+                {
+                    opcode: 'signInWithGoogle',
+                    blockType: Scratch.BlockType.COMMAND,
+                    text: 'se connecter avec Google',
+                },
+                { 
+                    opcode: 'getMyUserId', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'mon ID d\'utilisateur'
+                },
+                {
+                    opcode: 'updateUserPseudo',
+                    blockType: Scratch.BlockType.COMMAND,
+                    text: 'définir mon nom d\'utilisateur à [USERNAME]',
+                    arguments: {
+                        USERNAME: {
+                            type: Scratch.ArgumentType.STRING,
+                            defaultValue: 'Pseudo'
+                        }
+                    }
+                },
+                {
+                    opcode: 'getMyUsername',
+                    blockType: Scratch.BlockType.REPORTER,
+                    text: 'mon nom d\'utilisateur'
+                },
+                {
+                    opcode: 'saveIdToLocalStorage',
+                    blockType: Scratch.BlockType.COMMAND,
+                    text: 'enregistrer mon [ID_TYPE] localement',
+                    arguments: {
+                        ID_TYPE: {
+                            type: Scratch.ArgumentType.STRING,
+                            menu: 'local_storage_id_types'
+                        }
+                    }
+                },
+                {
+                    opcode: 'loadIdFromLocalStorage',
+                    blockType: Scratch.BlockType.COMMAND,
+                    text: 'charger mon [ID_TYPE] depuis le stockage local',
+                    arguments: {
+                        ID_TYPE: {
+                            type: Scratch.ArgumentType.STRING,
+                            menu: 'local_storage_id_types'
+                        }
+                    }
+                },
+                {
+                    opcode: 'getLocalStorageId',
+                    blockType: Scratch.BlockType.REPORTER,
+                    text: 'obtenir mon [ID_TYPE] stocké localement',
+                    arguments: {
+                        ID_TYPE: {
+                            type: Scratch.ArgumentType.STRING,
+                            menu: 'local_storage_id_types'
+                        }
+                    }
+                },
+                {
+                    opcode: 'clearLocalSession',
+                    blockType: Scratch.BlockType.COMMAND,
+                    text: 'effacer ma session locale',
+                },
+                { 
+                    opcode: 'updateScore', 
+                    blockType: Scratch.BlockType.COMMAND, 
+                    text: 'Mettre à jour le score [SCORE] dans la ligue [CATEGORY] de [PERIOD]', 
+                    arguments: { 
+                        SCORE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 }, 
+                        CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, 
+                        PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } 
+                    } 
+                },
+                { 
+                    opcode: 'getLeagueScores', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'Obtenir les scores de la ligue [CATEGORY] de [PERIOD]', 
+                    arguments: { 
+                        CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, 
+                        PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } 
+                    } 
+                },
+                { opcode: 'getLeagueScoreByIndex', blockType: Scratch.BlockType.REPORTER, text: 'Obtenir le [INDEX] rang du score dans la ligue [CATEGORY] de [PERIOD]', arguments: { INDEX: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 }, CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getLeagueNameByIndex', blockType: Scratch.BlockType.REPORTER, text: 'Obtenir le [INDEX] nom du joueur dans la ligue [CATEGORY] de [PERIOD]', arguments: { INDEX: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 }, CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getLeagueIdByIndex', blockType: Scratch.BlockType.REPORTER, text: 'Obtenir le [INDEX] ID du joueur dans la ligue [CATEGORY] de [PERIOD]', arguments: { INDEX: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 }, CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                
+                // Variantes avec zones de texte, sans "(texte)" à la fin
+                { 
+                    opcode: 'getLeagueScoreByTextInput', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'Obtenir le [INDEX] rang score dans la ligue [CATEGORY_TEXT] de [PERIOD_TEXT]', 
+                    arguments: { 
+                        INDEX: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 }, 
+                        CATEGORY_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'best' }, 
+                        PERIOD_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'jour' } 
+                    } 
+                },
+                { 
+                    opcode: 'getLeagueNameByTextInput', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'Obtenir le [INDEX] rang nom du joueur dans la ligue [CATEGORY_TEXT] de [PERIOD_TEXT]', 
+                    arguments: { 
+                        INDEX: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 }, 
+                        CATEGORY_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'best' }, 
+                        PERIOD_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'jour' } 
+                    } 
+                },
+                { 
+                    opcode: 'getLeagueIdByTextInput', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'Obtenir le [INDEX] rang ID du joueur dans la ligue [CATEGORY_TEXT] de [PERIOD_TEXT]', 
+                    arguments: { 
+                        INDEX: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 }, 
+                        CATEGORY_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'best' }, 
+                        PERIOD_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'jour' } 
+                    } 
+                },
+                { 
+                    opcode: 'getLeagueScoresByTextInput', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'Obtenir les scores de la ligue [CATEGORY_TEXT] de [PERIOD_TEXT]', 
+                    arguments: { 
+                        CATEGORY_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'best' }, 
+                        PERIOD_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'jour' } 
+                    } 
+                },
+                { 
+                    opcode: 'getMyRankByTextInput', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'Obtenir mon rang dans la ligue [CATEGORY_TEXT] de [PERIOD_TEXT]', 
+                    arguments: { 
+                        CATEGORY_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'best' }, 
+                        PERIOD_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'jour' } 
+                    } 
+                },
+                { 
+                    opcode: 'getScoreForUserIdByTextInput', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'Obtenir le score de l\'utilisateur [USER_ID] dans la ligue [CATEGORY_TEXT] de [PERIOD_TEXT]', 
+                    arguments: { 
+                        USER_ID: { type: Scratch.ArgumentType.STRING, defaultValue: '' }, 
+                        CATEGORY_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'best' }, 
+                        PERIOD_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'jour' } 
+                    } 
+                },
+                { 
+                    opcode: 'getMyScoreByTextInput', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'Obtenir mon score dans la ligue [CATEGORY_TEXT] de [PERIOD_TEXT]', 
+                    arguments: { 
+                        CATEGORY_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'best' }, 
+                        PERIOD_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'jour' } 
+                    } 
+                },
+                { 
+                    opcode: 'getNumberOfPlayersInLeagueByTextInput', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'Nombre de joueurs dans la ligue [CATEGORY_TEXT] de [PERIOD_TEXT]', 
+                    arguments: { 
+                        CATEGORY_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'best' }, 
+                        PERIOD_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'jour' } 
+                    } 
+                },
+                { 
+                    opcode: 'getBestScoreInLeagueByTextInput', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'Meilleur score de la ligue [CATEGORY_TEXT] de [PERIOD_TEXT]', 
+                    arguments: { 
+                        CATEGORY_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'best' }, 
+                        PERIOD_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'jour' } 
+                    } 
+                },
+                { 
+                    opcode: 'getLowestScoreInLeagueByTextInput', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'Moins bon score de la ligue [CATEGORY_TEXT] de [PERIOD_TEXT]', 
+                    arguments: { 
+                        CATEGORY_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'best' }, 
+                        PERIOD_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'jour' } 
+                    } 
+                },
+                { 
+                    opcode: 'hasScoreInLeagueByTextInput', 
+                    blockType: Scratch.BlockType.BOOLEAN, 
+                    text: 'Est-ce que j\'ai un score dans la ligue [CATEGORY_TEXT] de [PERIOD_TEXT] ?', 
+                    arguments: { 
+                        CATEGORY_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'best' }, 
+                        PERIOD_TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: 'jour' } 
+                    } 
+                },
+                { opcode: 'getRankForUserId', blockType: Scratch.BlockType.REPORTER, text: 'Obtenir le rang de l\'utilisateur [USER_ID] dans la ligue [CATEGORY] de [PERIOD]', arguments: { USER_ID: { type: Scratch.ArgumentType.STRING, defaultValue: '' }, CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getMyRank', blockType: Scratch.BlockType.REPORTER, text: 'Obtenir mon rang dans la ligue [CATEGORY] de [PERIOD]', arguments: { CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getScoreForUserId', blockType: Scratch.BlockType.REPORTER, text: 'Obtenir le score de l\'utilisateur [USER_ID] dans la ligue [CATEGORY] de [PERIOD]', arguments: { USER_ID: { type: Scratch.ArgumentType.STRING, defaultValue: '' }, CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getMyScore', blockType: Scratch.BlockType.REPORTER, text: 'Obtenir mon score dans la ligue [CATEGORY] de [PERIOD]', arguments: { CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'isUserInLeague', blockType: Scratch.BlockType.BOOLEAN, text: 'Est-ce que l\'utilisateur [USER_ID] est dans la ligue [CATEGORY] de [PERIOD] ?', arguments: { USER_ID: { type: Scratch.ArgumentType.STRING, defaultValue: '' }, CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'refreshLeagueScores', blockType: Scratch.BlockType.COMMAND, text: 'Actualiser les scores de la ligue [CATEGORY] de [PERIOD]', arguments: { CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getNumberOfPlayersInLeague', blockType: Scratch.BlockType.REPORTER, text: 'Nombre de joueurs dans la ligue [CATEGORY] de [PERIOD]', arguments: { CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getBestScoreInLeague', blockType: Scratch.BlockType.REPORTER, text: 'Meilleur score de la ligue [CATEGORY] de [PERIOD]', arguments: { CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getLowestScoreInLeague', blockType: Scratch.BlockType.REPORTER, text: 'Moins bon score de la ligue [CATEGORY] de [PERIOD]', arguments: { CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'isLeagueEmpty', blockType: Scratch.BlockType.BOOLEAN, text: 'La ligue [CATEGORY] de [PERIOD] est vide ?', arguments: { CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getFormattedLeagueEntryByIndex', blockType: Scratch.BlockType.REPORTER, text: 'Obtenir le [INDEX] rang complet de la ligue [CATEGORY] de [PERIOD]', arguments: { INDEX: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 }, CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getLeagueServerStatus', blockType: Scratch.BlockType.REPORTER, text: 'État du serveur de ligues' },
+                { opcode: 'hasScoreInLeague', blockType: Scratch.BlockType.BOOLEAN, text: 'Est-ce que j\'ai un score dans la ligue [CATEGORY] de [PERIOD] ?', arguments: { CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                {
+                    opcode: 'addAllScore', 
+                    blockType: Scratch.BlockType.COMMAND, 
+                    text: 'Mettre à jour [SCORE] dans toutes les ligues (jour, semaine, mois, année)', 
+                    arguments: { 
+                        SCORE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 }
+                    } 
+                },
+                { opcode: 'sortLeagueScores', blockType: Scratch.BlockType.COMMAND, text: 'Trier la ligue [CATEGORY] de [PERIOD] par [ORDER]', arguments: { CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' }, ORDER: { type: Scratch.ArgumentType.STRING, menu: 'orders' } } },
+                { opcode: 'searchAndSortTopPlayers', blockType: Scratch.BlockType.REPORTER, text: 'Rechercher et trier les 10 meilleurs scores de [CATEGORY] de [PERIOD] avec la recherche [QUERY]', arguments: { CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' }, QUERY: { type: Scratch.ArgumentType.STRING, defaultValue: '' } } },
+                { opcode: 'checkAndSetNewRecord', blockType: Scratch.BlockType.COMMAND, text: 'Vérifier si le score [SCORE] est un record de la ligue [PERIOD]', arguments: { SCORE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getLastCheckResult', blockType: Scratch.BlockType.BOOLEAN, text: 'le dernier score vérifié était-il un record ?' },
+                { opcode: 'getTheCurrentBestScore', blockType: Scratch.BlockType.REPORTER, text: 'le meilleur score actuel de la ligue [PERIOD]', arguments: { PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getTopNPlayers', blockType: Scratch.BlockType.REPORTER, text: 'obtenir les [NUMBER] meilleurs scores de la ligue [CATEGORY] de [PERIOD]', arguments: { NUMBER: { type: Scratch.ArgumentType.NUMBER, defaultValue: 10 }, CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { opcode: 'getLastScoreDate', blockType: Scratch.BlockType.REPORTER, text: 'date du dernier score de [USER_ID] dans la ligue [CATEGORY] de [PERIOD]', arguments: { USER_ID: { type: Scratch.ArgumentType.STRING, defaultValue: '' }, CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' } } },
+                { 
+                    opcode: 'getLeaguePlayersRange', 
+                    blockType: Scratch.BlockType.REPORTER, 
+                    text: 'Obtenir les joueurs de la ligue [CATEGORY] de [PERIOD] du rang [START_RANK] au rang [END_RANK]', 
+                    arguments: { 
+                        CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' }, 
+                        PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' },
+                        START_RANK: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+                        END_RANK: { type: Scratch.ArgumentType.NUMBER, defaultValue: 10 }
+                    } 
+                },
+                {
+                    opcode: 'startAutoRefreshLeague',
+                    blockType: Scratch.BlockType.COMMAND,
+                    text: 'Démarrer l\'actualisation automatique de la ligue [CATEGORY] de [PERIOD] toutes les [INTERVAL_SECONDS] secondes',
+                    arguments: {
+                        CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' },
+                        PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' },
+                        INTERVAL_SECONDS: { type: Scratch.ArgumentType.NUMBER, defaultValue: 10 }
+                    }
+                },
+                {
+                    opcode: 'stopAutoRefreshLeague',
+                    blockType: Scratch.BlockType.COMMAND,
+                    text: 'Arrêter l\'actualisation automatique de la ligue [CATEGORY] de [PERIOD]',
+                    arguments: {
+                        CATEGORY: { type: Scratch.ArgumentType.STRING, menu: 'categories' },
+                        PERIOD: { type: Scratch.ArgumentType.STRING, menu: 'periods' },
+                    }
+                },
+            ],
+            menus: {
+                categories: ['best', 'total'],
+                periods: ['jour', 'semaine', 'mois', 'année'],
+                orders: ['décroissant', 'croissant'],
+                local_storage_id_types: ['ID Utilisateur', 'Pseudo']
+            }
+        };
+    }
+    
+    LOCAL_STORAGE_USER_ID_KEY = 'leagues_myUserId';
+    LOCAL_STORAGE_USERNAME_KEY = 'leagues_myUsername';
+    // *** FIX APPLIQUÉ ICI : Utilise le même mécanisme d'authentification invité que votre extension "qui fonctionne" ***
+    async authenticateGuest() {
+        try {
+            const resp = await fetch(`${this.RENDER_URL}/getToken`, { method: 'POST' });
+            const data = await resp.json();
+            if (resp.ok && data.sessionKey && data.uid) {
+                this.authToken = data.sessionKey; 
+                this.myUserId = data.uid;       
+                this.myUsername = ""; // Réinitialiser le pseudo pour une nouvelle session invité
+                console.log(`Nouvelle session invité authentifiée. ID: ${this.myUserId}`);
+            } else {
+                console.error("Erreur d'authentification invité :", data.error || "Réponse invalide du serveur");
+                this.authToken = null;
+                this.myUserId = null;
+                this.myUsername = null;
+            }
+        } catch (err) {
+            console.error("Erreur lors de la requête de la clé de session invité:", err);
+            this.authToken = null;
+            this.myUserId = null;
+            this.myUsername = null;
+        }
+    }
+    async signInWithGoogle() {
+        if (!this.firebaseAuth) {
+            console.error("Firebase Auth n'est pas initialisé. Impossible de se connecter avec Google. Tentative de réinitialisation.");
+            await this.initializeFirebaseInExtension(); // Tente de recharger/réinitialiser Auth
+            if (!this.firebaseAuth) {
+                 console.error("Échec de l'initialisation Firebase Auth. Abandon.");
+                 return;
+            }
+        }
+        try {
+            const provider = new firebase.auth.GoogleAuthProvider();
+            const result = await this.firebaseAuth.signInWithPopup(provider);
+            const user = result.user;
+            this.myUserId = user.uid;
+            this.myUsername = user.displayName || user.email || `Utilisateur Firebase ${user.uid.substring(0, 8)}`;
+            this.authToken = await user.getIdToken();
+            console.log(`Connecté avec Google ! UID: ${this.myUserId}, Nom: ${this.myUsername}, Token (partiel): ${this.authToken.substring(0, 20)}...`);
+            if (user.displayName && this.myUsername !== "") {
+                await this.updateUserPseudo({ USERNAME: this.myUsername });
+            }
+            this.cachedScores.clear();
+        } catch (error) {
+            console.error("Erreur de connexion Google:", error);
+            this.myUserId = null;
+            this.myUsername = null;
+            this.authToken = null;
+            if (error.code === 'auth/popup-closed-by-user') {
+                console.warn("Connexion annulée par l'utilisateur.");
+            } else if (error.code === 'auth/cancelled-popup-request') {
+                console.warn("Requête de popup annulée (tentative de connexion rapide).");
+            }
+        }
+    }
+    
+    getMyUserId() {
+        return this.myUserId || "";
+    }
+    async updateUserPseudo(args) {
+        if (!this.myUserId || !this.authToken) {
+            console.error("Veuillez vous authentifier avant de mettre à jour le pseudo.");
+            return;
+        }
+        const { USERNAME } = args;
+        try {
+            const resp = await fetch(`${this.RENDER_URL}/updateUserPseudo`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${this.authToken}`,
+                    'X-User-ID': this.myUserId
+                },
+                body: JSON.stringify({
+                    pseudo: USERNAME
+                })
+            });
+    
+            if (resp.ok) {
+                this.myUsername = USERNAME;
+            } else {
+                const errorData = await resp.json().catch(() => ({ message: resp.statusText }));
+                console.error("Erreur lors de la mise à jour du pseudo:", errorData);
+            }
+        } catch (err) {
+            console.error("Erreur updateUserPseudo:", err);
+        }
+    }
+    
+    getMyUsername() {
+        return this.myUsername || "";
+    }
+    saveIdToLocalStorage(args) {
+        if (typeof localStorage === 'undefined') {
+            console.warn("localStorage n'est pas disponible.");
+            return;
+        }
+        const { ID_TYPE } = args;
+        try {
+            switch (ID_TYPE) {
+                case 'ID Utilisateur':
+                    if (this.myUserId) localStorage.setItem(this.LOCAL_STORAGE_USER_ID_KEY, this.myUserId);
+                    break;
+                case 'Pseudo':
+                    if (this.myUsername) localStorage.setItem(this.LOCAL_STORAGE_USERNAME_KEY, this.myUsername);
+                    break;
+            }
+            console.log(`${ID_TYPE} enregistré localement.`);
+        } catch (e) {
+            console.error(`Erreur lors de l'enregistrement de ${ID_TYPE} localement:`, e);
+        }
+    }
+    loadIdFromLocalStorage(args) {
+        if (typeof localStorage === 'undefined') {
+            console.warn("localStorage n'est pas disponible.");
+            return;
+        }
+        const { ID_TYPE } = args;
+        try {
+            let loadedValue = "";
+            switch (ID_TYPE) {
+                case 'ID Utilisateur':
+                    loadedValue = localStorage.getItem(this.LOCAL_STORAGE_USER_ID_KEY);
+                    if (loadedValue) this.myUserId = loadedValue;
+                    break;
+                case 'Pseudo':
+                    loadedValue = localStorage.getItem(this.LOCAL_STORAGE_USERNAME_KEY);
+                    if (loadedValue) this.myUsername = loadedValue;
+                    break;
+            }
+            if (loadedValue) {
+                console.log(`${ID_TYPE} chargé depuis le stockage local: ${loadedValue}`);
+            } else {
+                console.log(`${ID_TYPE} non trouvé dans le stockage local.`);
+            }
+            
+        } catch (e) {
+            console.error(`Erreur lors du chargement de ${ID_TYPE} localement:`, e);
+        }
+    }
+    getLocalStorageId(args) {
+        if (typeof localStorage === 'undefined') {
+            return "";
+        }
+        const { ID_TYPE } = args;
+        try {
+            switch (ID_TYPE) {
+                case 'ID Utilisateur':
+                    return localStorage.getItem(this.LOCAL_STORAGE_USER_ID_KEY) || "";
+                case 'Pseudo':
+                    return localStorage.getItem(this.LOCAL_STORAGE_USERNAME_KEY) || "";
+            }
+        } catch (e) {
+            console.error(`Erreur lors de la récupération de ${ID_TYPE} depuis le stockage local:`, e);
+            return "";
+        }
+        return "";
+    }
+    clearLocalSession() {
+        if (typeof localStorage === 'undefined') {
+            console.warn("localStorage n'est pas disponible.");
+            return;
+        }
+        try {
+            localStorage.removeItem(this.LOCAL_STORAGE_USER_ID_KEY);
+            localStorage.removeItem(this.LOCAL_STORAGE_USERNAME_KEY);
+            console.log("Informations de session locales effacées.");
+        } catch (e) {
+            console.error("Erreur lors de l'effacement de la session locale:", e);
+        }
+    }
+    async updateScore(args) {
+        if (!this.myUserId || !this.authToken) {
+            console.error("Veuillez vous authentifier avant de mettre à jour le score.");
+            return;
+        }
+        try {
+            const { SCORE, CATEGORY, PERIOD } = args;
+            const resp = await fetch(`${this.RENDER_URL}/updateLeague`, {
+                method: 'POST',
+                headers: { 
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${this.authToken}`,
+                    'X-User-ID': this.myUserId
+                },
+                body: JSON.stringify({
+                    score: Number(SCORE),
+                    category: CATEGORY.toLowerCase(), // Ensure consistency
+                    period: PERIOD.toLowerCase() // Ensure consistency
+                })
+            });
+            if (!resp.ok) {
+                const errorData = await resp.json().catch(() => ({ message: resp.statusText }));
+                console.error("Erreur lors de la mise à jour du score:", errorData);
+            } else {
+                console.log(`Score ${SCORE} mis à jour dans la ligue ${CATEGORY}/${PERIOD}.`);
+                const cacheKey = `${CATEGORY.toLowerCase()}-${PERIOD.toLowerCase()}`;
+                this.cachedScores.delete(cacheKey); // Invalider le cache pour cette ligue
+            }
+        } catch (err) {
+            console.error("Erreur updateScore:", err);
+        }
+    }
+    // Fonction utilitaire pour récupérer les scores de ligue de manière générique
+    async _getLeagueScoresGeneric(categoryInput, periodInput) {
+        const category = categoryInput.toLowerCase();
+        const period = periodInput.toLowerCase();
+        const cacheKey = `${category}-${period}`;
+        let scores = this.cachedScores.get(cacheKey);
+        if (!scores) {
+            try {
+                const resp = await fetch(`${this.RENDER_URL}/getLeague/${period}/${category}`);
+                scores = await resp.json();
+                this.cachedScores.set(cacheKey, scores || []);
+            } catch (err) {
+                console.error(`Erreur lors de la récupération des scores de la ligue ${category}/${period}:`, err);
+                return []; // Retourne un tableau vide en cas d'erreur
+            }
+        }
+        return scores;
+    }
+    async getLeagueScores(args) {
+        try {
+            const { CATEGORY, PERIOD } = args;
+            const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+            const formattedScores = (scores || []).map(entry => `${entry.pseudo || entry.uid}: ${entry.score}`).join(" | ");
+            return formattedScores;
+        } catch (err) {
+            console.error("Erreur getLeagueScores:", err);
+            return "Erreur";
+        }
+    }
+    
+    // NOUVEAU BLOC : Obtenir les scores avec entrée texte
+    async getLeagueScoresByTextInput(args) {
+        try {
+            const { CATEGORY_TEXT, PERIOD_TEXT } = args;
+            const scores = await this._getLeagueScoresGeneric(CATEGORY_TEXT, PERIOD_TEXT);
+            const formattedScores = (scores || []).map(entry => `${entry.pseudo || entry.uid}: ${entry.score}`).join(" | ");
+            return formattedScores;
+        } catch (err) {
+            console.error("Erreur getLeagueScoresByTextInput:", err);
+            return "Erreur";
+        }
+    }
+    async getLeagueScoreByIndex(args) {
+        const { INDEX, CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        
+        const entry = scores ? scores[Number(INDEX) - 1] : undefined; 
+        return entry ? entry.score : ""; 
+    }
+    
+    async getLeagueNameByIndex(args) {
+        const { INDEX, CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        
+        const entry = scores ? scores[Number(INDEX) - 1] : undefined;
+        return entry ? (entry.pseudo || entry.uid) : "";
+    }
+    
+    async getLeagueIdByIndex(args) {
+        const { INDEX, CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        
+        const entry = scores ? scores[Number(INDEX) - 1] : undefined;
+        return entry ? entry.uid : "";
+    }
+    async getLeagueScoreByTextInput(args) {
+        const { INDEX, CATEGORY_TEXT, PERIOD_TEXT } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY_TEXT, PERIOD_TEXT);
+        
+        const entry = scores ? scores[Number(INDEX) - 1] : undefined; 
+        return entry ? entry.score : ""; 
+    }
+    
+    async getLeagueNameByTextInput(args) {
+        const { INDEX, CATEGORY_TEXT, PERIOD_TEXT } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY_TEXT, PERIOD_TEXT);
+        
+        const entry = scores ? scores[Number(INDEX) - 1] : undefined;
+        return entry ? (entry.pseudo || entry.uid) : "";
+    }
+    
+    async getLeagueIdByTextInput(args) {
+        const { INDEX, CATEGORY_TEXT, PERIOD_TEXT } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY_TEXT, PERIOD_TEXT);
+        
+        const entry = scores ? scores[Number(INDEX) - 1] : undefined;
+        return entry ? entry.uid : "";
+    }
+    
+    async getRankForUserId(args) {
+        const { USER_ID, CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        
+        if (!USER_ID) return -1;
+        if (!Array.isArray(scores)) return -1;
+        const rank = scores.findIndex(entry => entry.uid === USER_ID);
+        return rank !== -1 ? rank + 1 : -1;
+    }
+    // NOUVEAU BLOC : Obtenir le rang d'un utilisateur avec entrée texte
+    async getRankForUserIdByTextInput(args) {
+        const { USER_ID, CATEGORY_TEXT, PERIOD_TEXT } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY_TEXT, PERIOD_TEXT);
+        
+        if (!USER_ID) return -1;
+        if (!Array.isArray(scores)) return -1;
+        const rank = scores.findIndex(entry => entry.uid === USER_ID);
+        return rank !== -1 ? rank + 1 : -1;
+    }
+    
+    async getMyRank(args) {
+        if (!this.myUserId) return -1;
+        return this.getRankForUserId({ USER_ID: this.myUserId, CATEGORY: args.CATEGORY, PERIOD: args.PERIOD });
+    }
+    // NOUVEAU BLOC : Obtenir mon rang avec entrée texte
+    async getMyRankByTextInput(args) {
+        if (!this.myUserId) return -1;
+        return this.getRankForUserIdByTextInput({ USER_ID: this.myUserId, CATEGORY_TEXT: args.CATEGORY_TEXT, PERIOD_TEXT: args.PERIOD_TEXT });
+    }
+    async getScoreForUserId(args) {
+        const { USER_ID, CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        if (!USER_ID) return 0;
+        
+        if (!Array.isArray(scores)) return 0;
+        const entry = scores.find(entry => entry.uid === USER_ID);
+        return entry ? entry.score : 0;
+    }
+    // NOUVEAU BLOC : Obtenir le score d'un utilisateur avec entrée texte
+    async getScoreForUserIdByTextInput(args) {
+        const { USER_ID, CATEGORY_TEXT, PERIOD_TEXT } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY_TEXT, PERIOD_TEXT);
+        if (!USER_ID) return 0;
+        
+        if (!Array.isArray(scores)) return 0;
+        const entry = scores.find(entry => entry.uid === USER_ID);
+        return entry ? entry.score : 0;
+    }
+    async getMyScore(args) {
+        if (!this.myUserId) return 0;
+        return this.getScoreForUserId({ USER_ID: this.myUserId, CATEGORY: args.CATEGORY, PERIOD: args.PERIOD });
+    }
+    // NOUVEAU BLOC : Obtenir mon score avec entrée texte
+    async getMyScoreByTextInput(args) {
+        if (!this.myUserId) return 0;
+        return this.getScoreForUserIdByTextInput({ USER_ID: this.myUserId, CATEGORY_TEXT: args.CATEGORY_TEXT, PERIOD_TEXT: args.PERIOD_TEXT });
+    }
+    
+    async isUserInLeague(args) {
+        const { USER_ID, CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        
+        if (!USER_ID) return false;
+        
+        if (!Array.isArray(scores)) return false;
+        return scores.some(entry => entry.uid === USER_ID);
+    }
+    
+    async refreshLeagueScores(args) {
+        console.log(`Actualisation des scores de la ligue ${args.CATEGORY} pour la période ${args.PERIOD}...`);
+        // Ensure cacheKey generation matches _getLeagueScoresGeneric
+        const cacheKey = `${args.CATEGORY.toLowerCase()}-${args.PERIOD.toLowerCase()}`;
+        this.cachedScores.delete(cacheKey); // Invalider le cache
+        await this._getLeagueScoresGeneric(args.CATEGORY, args.PERIOD); // Recharger les scores
+        console.log(`Scores de la ligue ${args.CATEGORY} pour la période ${args.PERIOD} actualisés.`);
+    }
+    async getNumberOfPlayersInLeague(args) {
+        const { CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        
+        return scores ? scores.length : 0;
+    }
+    // NOUVEAU BLOC : Nombre de joueurs avec entrée texte
+    async getNumberOfPlayersInLeagueByTextInput(args) {
+        const { CATEGORY_TEXT, PERIOD_TEXT } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY_TEXT, PERIOD_TEXT);
+        
+        return scores ? scores.length : 0;
+    }
+    async getBestScoreInLeague(args) {
+        const { CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        
+        return (scores && scores.length > 0) ? scores[0].score : 0; 
+    }
+    // NOUVEAU BLOC : Meilleur score avec entrée texte
+    async getBestScoreInLeagueByTextInput(args) {
+        const { CATEGORY_TEXT, PERIOD_TEXT } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY_TEXT, PERIOD_TEXT);
+        
+        return (scores && scores.length > 0) ? scores[0].score : 0; 
+    }
+    
+    async getLowestScoreInLeague(args) {
+        const { CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        return (scores && scores.length > 0) ? scores[scores.length - 1].score : 0;
+    }
+    // NOUVEAU BLOC : Moins bon score avec entrée texte
+    async getLowestScoreInLeagueByTextInput(args) {
+        const { CATEGORY_TEXT, PERIOD_TEXT } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY_TEXT, PERIOD_TEXT);
+        return (scores && scores.length > 0) ? scores[scores.length - 1].score : 0;
+    }
+    
+    async isLeagueEmpty(args) {
+        const { CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        
+        return scores ? scores.length === 0 : true;
+    }
+    // NOUVEAU BLOC : Est-ce que j'ai un score dans la ligue avec entrée texte
+    async hasScoreInLeagueByTextInput(args) {
+        const { CATEGORY_TEXT, PERIOD_TEXT } = args;
+        if (!this.myUserId) return false;
+        
+        const scores = await this._getLeagueScoresGeneric(CATEGORY_TEXT, PERIOD_TEXT);
+        
+        if (!Array.isArray(scores)) return false;
+        return scores.some(entry => entry.uid === this.myUserId);
+    }
+    async getFormattedLeagueEntryByIndex(args) {
+        const { INDEX, CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        const entry = scores ? scores[Number(INDEX) - 1] : undefined;
+        if (!entry) return "";
+        
+        const username = entry.pseudo || entry.uid;
+        return `${INDEX}. ${username}: ${entry.score}`;
+    }
+    
+    async getLeagueServerStatus() {
+        try {
+            const resp = await fetch(this.RENDER_URL, {
+                method: 'HEAD',
+                signal: AbortSignal.timeout(5000)
+            });
+            return resp.ok ? "En ligne" : `Hors ligne (HTTP ${resp.status})`;
+        } catch (err) {
+            if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+                return "Hors ligne (Délai dépassé)";
+            } else {
+                return `Hors ligne (Erreur réseau: ${err.message})`;
+            }
+        }
+    }
+    
+    async hasScoreInLeague(args) {
+        const { CATEGORY, PERIOD } = args;
+        if (!this.myUserId) return false;
+        
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        
+        if (!Array.isArray(scores)) return false;
+        return scores.some(entry => entry.uid === this.myUserId);
+    }
+    
+    async addAllScore(args) {
+        if (!this.myUserId || !this.authToken) {
+            console.error("Veuillez vous authentifier avant d'ajouter tous les scores.");
+            return;
+        }
+        const { SCORE } = args;
+        const periods = ['jour', 'semaine', 'mois', 'année'];
+        try {
+            for (const period of periods) {
+                // Mise à jour pour 'total'
+                await this.updateScore({
+                    SCORE: SCORE,
+                    CATEGORY: 'total',
+                    PERIOD: period
+                });
+                // Mise à jour pour 'best'
+                await this.updateScore({
+                    SCORE: SCORE,
+                    CATEGORY: 'best',
+                    PERIOD: period
+                });
+            }
+        } catch (err) {
+            console.error("Erreur addAllScore:", err);
+        }
+    }
+    
+    async sortLeagueScores(args) {
+        console.warn("Le bloc de tri est obsolète. Le serveur renvoie déjà les scores triés.");
+    }
+    
+    async searchAndSortTopPlayers(args) {
+        const { CATEGORY, PERIOD, QUERY } = args;
+        try {
+            const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+            if (!Array.isArray(scores)) return "Erreur: Données de ligue non valides.";
+            const matchingPlayers = (scores || []).filter(entry => 
+                (entry.pseudo && entry.pseudo.toLowerCase().includes(QUERY.toLowerCase())) ||
+                (entry.uid && entry.uid.toLowerCase().includes(QUERY.toLowerCase()))
+            );
+            const top10 = matchingPlayers.slice(0, 10);
+            
+            const formattedResults = top10.map((entry, index) => {
+                const username = entry.pseudo || entry.uid;
+                return `${index + 1}. ${username}: ${entry.score}`;
+            }).join(" | ");
+            
+            return formattedResults;
+        } catch (err) {
+            console.error("Erreur searchAndSortTopPlayers:", err);
+            return "Erreur";
+        }
+    }
+    async checkAndSetNewRecord(args) {
+        if (!this.myUserId || !this.authToken) {
+            console.error("Veuillez vous authentifier avant de vérifier le record.");
+            this.isLastCheckNewRecord = false;
+            return;
+        }
+        
+        try {
+            const { SCORE, PERIOD } = args;
+            const resp = await fetch(`${this.RENDER_URL}/updateLeague`, {
+                method: 'POST',
+                headers: { 
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${this.authToken}`,
+                    'X-User-ID': this.myUserId
+                },
+                body: JSON.stringify({
+                    score: Number(SCORE),
+                    category: "best", // Toujours 'best' pour cette vérification
+                    period: PERIOD.toLowerCase() // Ensure consistency
+                })
+            });
+    
+            if (resp.ok) {
+                const responseData = await resp.json();
+                this.isLastCheckNewRecord = responseData.isNewRecord === true;
+                if (this.isLastCheckNewRecord) {
+                    console.log(`Nouveau record détecté et mis à jour: ${SCORE}.`);
+                } else {
+                    console.log(`Pas de nouveau record pour ${SCORE}.`);
+                }
+                const cacheKey = `best-${PERIOD.toLowerCase()}`;
+                this.cachedScores.delete(cacheKey); // Invalider le cache pour le 'best' de cette période
+            } else {
+                this.isLastCheckNewRecord = false;
+                const errorData = await resp.json().catch(() => ({ message: resp.statusText }));
+                console.error("Erreur lors de la vérification et de la mise à jour du record:", errorData);
+            }
+        } catch (err) {
+            console.error("Erreur checkAndSetNewRecord:", err);
+            this.isLastCheckNewRecord = false;
+        }
+    }
+    
+    getLastCheckResult() {
+        return this.isLastCheckNewRecord;
+    }
+    async getTheCurrentBestScore(args) {
+        return this.getBestScoreInLeague({ CATEGORY: 'best', PERIOD: args.PERIOD });
+    }
+    async getTopNPlayers(args) {
+        const { NUMBER, CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        
+        if (!Array.isArray(scores)) return "Erreur: Données de ligue non valides.";
+        const topN = (scores || []).slice(0, Number(NUMBER));
+        
+        const formattedResults = topN.map((entry, index) => {
+            const username = entry.pseudo || entry.uid;
+            return `${index + 1}. ${username}: ${entry.score}`;
+        }).join(" | ");
+        
+        return formattedResults;
+    }
+    async getLastScoreDate(args) {
+        const { USER_ID, CATEGORY, PERIOD } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        if (!Array.isArray(scores)) return "Non trouvée";
+        const entry = scores.find(entry => entry.uid === USER_ID);
+        if (entry && entry.lastUpdated) {
+            const date = new Date(entry.lastUpdated);
+            return date.toLocaleDateString();
+        }
+        return "Non trouvée";
+    }
+    async getLeaguePlayersRange(args) {
+        const { CATEGORY, PERIOD, START_RANK, END_RANK } = args;
+        const scores = await this._getLeagueScoresGeneric(CATEGORY, PERIOD);
+        if (!Array.isArray(scores)) return "Erreur: Données de ligue non valides.";
+        const start = Math.max(0, Number(START_RANK) - 1); 
+        const end = Math.min(scores.length, Number(END_RANK)); 
+        const rangePlayers = scores.slice(start, end);
+        
+        const formattedResults = rangePlayers.map((entry, index) => {
+            const username = entry.pseudo || entry.uid;
+            return `${start + index + 1}. ${username}: ${entry.score}`;
+        }).join(" | ");
+        
+        return formattedResults;
+    }
+    async startAutoRefreshLeague(args) {
+        const { CATEGORY, PERIOD, INTERVAL_SECONDS } = args;
+        const refreshKey = `${CATEGORY.toLowerCase()}-${PERIOD.toLowerCase()}`; // Ensure consistency
+        if (this.autoRefreshIntervals.has(refreshKey)) {
+            clearInterval(this.autoRefreshIntervals.get(refreshKey));
+            console.log(`Ancien rafraîchissement automatique arrêté pour ${refreshKey}.`);
+        }
+        const intervalMs = Math.max(1, Number(INTERVAL_SECONDS)) * 1000;
+        console.log(`Démarrage de l'actualisation automatique pour ${refreshKey} toutes les ${INTERVAL_SECONDS} secondes.`);
+        // Effectuer un premier rafraîchissement immédiatement
+        await this.refreshLeagueScores({ CATEGORY, PERIOD });
+        const intervalId = setInterval(async () => {
+            await this.refreshLeagueScores({ CATEGORY, PERIOD });
+        }, intervalMs);
+        this.autoRefreshIntervals.set(refreshKey, intervalId);
+    }
+    stopAutoRefreshLeague(args) {
+        const { CATEGORY, PERIOD } = args;
+        const refreshKey = `${CATEGORY.toLowerCase()}-${PERIOD.toLowerCase()}`; // Ensure consistency
+        if (this.autoRefreshIntervals.has(refreshKey)) {
+            clearInterval(this.autoRefreshIntervals.get(refreshKey));
+            this.autoRefreshIntervals.delete(refreshKey);
+            console.log(`Arrêt de l'actualisation automatique pour ${refreshKey}.`);
+        } else {
+            console.log(`Aucune actualisation automatique en cours pour ${refreshKey}.`);
+        }
+    }
+}
+Scratch.extensions.register(new LeaguesExtension());
